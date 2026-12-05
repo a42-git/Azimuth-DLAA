@@ -13,6 +13,7 @@
 
 #include "game_profile.h"
 #include "common.h"
+#include "engine.h"
 
 HMODULE proxy_system_dxgi(void);
 
@@ -979,6 +980,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommandList(ID3D12Device *dev, UINT 
 
 static HRESULT WINAPI hook_D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void **out) {
     HRESULT hr = real_D3D12CreateDevice(adapter, fl, riid, out);
+    if (SUCCEEDED(hr) && out && *out) fm6_device_created(*out); /* FM6 engine: dormant once another game claims the process */
     if (SUCCEEDED(hr) && out && *out && !g_device) {
         ID3D12Device *dev = NULL;
         if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)*out, &IID_ID3D12Device, (void **)&dev))) {
@@ -1015,12 +1017,32 @@ static void poll_f11(void) {
     last = now;
 }
 
+static void poll_preset_key(void) {
+    static SHORT last;
+    SHORT now = GetAsyncKeyState(VK_F7) & 0x8000;
+    int chord = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000);
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    if (fg) {
+        GetWindowThreadProcessId(fg, &pid);
+    }
+    if (pid != GetCurrentProcessId()) {
+        last = now;
+        return;
+    }
+    if (now && !last && chord) {
+        dlss_cycle_preset();
+    }
+    last = now;
+}
+
 static volatile LONG hotkey_thread_started;
 
 static DWORD WINAPI hotkey_thread_main(LPVOID unused) {
     (void)unused;
     for (;;) {
         poll_f11();
+        poll_preset_key();
         Sleep(10);
     }
 }
@@ -1045,6 +1067,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(IDXGIFactory2 *f, I
                                                              const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs,
                                                              IDXGIOutput *out, IDXGISwapChain1 **sc) {
     HRESULT hr = real_CreateSwapChainForHwnd(f, device, hwnd, desc, fs, out, sc);
+    if (SUCCEEDED(hr) && sc && *sc) fm6_swapchain_created(device, hwnd, desc, *sc);
     if (SUCCEEDED(hr) && sc && *sc) {
         ensure_hotkey_thread();
         log_msg("swap chain %ux%u format %d hooked", desc->Width, desc->Height, (int)desc->Format);
@@ -1130,6 +1153,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
         InitializeCriticalSection(&log_lock);
+        engine_init(inst);
+        fm6_engine_init(inst);
         wchar_t path[MAX_PATH];
         DWORD n = GetModuleFileNameW(inst, path, MAX_PATH);
         while (n && path[n - 1] != L'\\') {
@@ -1137,7 +1162,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         }
         lstrcpyW(path + n, L"azimuth_dlaa.log");
         log_file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        log_msg("Azimuth-DLAA unified build. Supported profiles: FH2, FH3. F11: DLAA on/off");
+        log_msg("Azimuth-DLAA unified build. Engines: FH profiles (FH2, FH3) + FM6, chosen by shader hash. F11: DLAA on/off, Ctrl+Shift+F7: preset");
         log_msg(patch_exe_import() ? "D3D12CreateDevice import patched" : "D3D12CreateDevice import NOT found");
     }
     return TRUE;

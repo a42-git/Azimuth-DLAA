@@ -18,10 +18,12 @@ typedef int (*PfnNgxEvaluate)(ID3D12GraphicsCommandList *cl, ID3D12Resource *col
                               ID3D12Resource *mv, ID3D12Resource *out, unsigned w, unsigned h, float jx, float jy,
                               float mv_scale_x, float mv_scale_y, int reset, int *ngx_result);
 typedef const char *(*PfnNgxResultString)(int ngx_result);
+typedef void (*PfnNgxSetCreateOptions)(int mv_jittered, int preset);
 
 static PfnNgxInit p_init;
 static PfnNgxEvaluate p_evaluate;
 static PfnNgxResultString p_result_string;
+static PfnNgxSetCreateOptions p_set_create_options; /* optional: newer bridge only */
 static int load_failed;
 static int ngx_ready;
 static int ngx_failed;
@@ -79,6 +81,8 @@ static int load(void) {
     *(FARPROC *)&p_init = GetProcAddress(m, "azngx_init");
     *(FARPROC *)&p_evaluate = GetProcAddress(m, "azngx_evaluate");
     *(FARPROC *)&p_result_string = GetProcAddress(m, "azngx_result_string");
+    *(FARPROC *)&p_set_create_options = GetProcAddress(m, "azngx_set_create_options");
+    if (!p_set_create_options) log_msg("DLSS: azimuth_ngx.dll has no preset support (rebuild the bridge); F7 preset switching is disabled");
     if (!p_init || !p_evaluate || !p_result_string) {
         log_msg("DLSS: azimuth_ngx.dll exports missing");
         p_evaluate = NULL;
@@ -103,6 +107,24 @@ void dlss_toggle(void) {
     log_msg("DLAA %s", enabled ? "ON" : "OFF");
 }
 
+
+/* DLAA render presets (NGX DLSS_Hint_Render_Preset_DLAA values). 0 = driver/NGX default, the behaviour of the
+   builds before preset switching existed. Ctrl+Shift+F7 cycles through the list. */
+static const struct { int value; const char *name; } presets[] = {
+    {0, "DEFAULT"}, {3, "C"}, {4, "D"}, {5, "E"}, {6, "F"}, {10, "J"}, {11, "K"}, {12, "L"}, {13, "M"},
+};
+static int preset_index;
+
+void dlss_cycle_preset(void) {
+    preset_index = (preset_index + 1) % (int)(sizeof(presets) / sizeof(presets[0]));
+    need_reset = 1;
+    log_msg("DLAA preset %s (%d)%s", presets[preset_index].name, presets[preset_index].value,
+            p_set_create_options ? "" : " - not available with this bridge");
+}
+
+const char *dlss_preset_name(void) {
+    return presets[preset_index].name;
+}
 
 int dlss_jitter(float *x, float *y) {
     if (!enabled || !jitter_live || !ngx_ready) {
@@ -209,6 +231,9 @@ int dlss_run(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, D3D12_RESOURC
         hooks_transition(cl, motion, motion_state, READ_STATE);
     }
     int r = 0;
+    if (p_set_create_options) {
+        p_set_create_options(0, presets[preset_index].value); /* the bridge recreates the feature only on change */
+    }
     /* Our motion vectors are UV-space offsets from current to previous position, so the scale
        to pixels is the render size (same convention as the FSR version). */
     int ok = p_evaluate(cl, color, depth, motion, out_tex, w, h, jitter_used ? jx : 0.0f, jitter_used ? jy : 0.0f,

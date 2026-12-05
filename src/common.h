@@ -13,6 +13,9 @@ void hooks_transition(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RE
 void dlss_init(ID3D12Device *device);
 int dlss_enabled(void);
 void dlss_toggle(void);
+/* Ctrl+Shift+F7: next DLAA render preset. */
+void dlss_cycle_preset(void);
+const char *dlss_preset_name(void);
 /* Jitter for the frame currently being recorded, in render pixels. Returns 0 when off. */
 int dlss_jitter(float *x, float *y);
 /* Runs DLAA on `color` in place (through an internal output texture and a copy).

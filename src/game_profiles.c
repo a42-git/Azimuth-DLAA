@@ -1,4 +1,5 @@
 #include "game_profile.h"
+#include "engine.h"
 #include <string.h>
 
 extern const GameProfile GAME_FH2;
@@ -79,6 +80,7 @@ const GameProfile *game_profile_match(const D3D12_SHADER_BYTECODE *ps, int *role
         if (selected != candidate) {
             return NULL;
         }
+        engine_claim(ENGINE_FH); /* a Forza Horizon shader: the FM6 engine goes dormant */
         if (role) {
             *role = found_role;
         }

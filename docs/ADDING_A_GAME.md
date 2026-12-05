@@ -37,3 +37,14 @@ If a new game needs behavior that cannot be expressed by `GameProfile`, add the 
 - Never change an already-validated profile while porting a new game unless testing proves it is required.
 - Prefer exact shader hashes over structural fallbacks in public builds.
 - Keep the one-process profile lock: a process can select one game profile and never switch later.
+
+## Engines (since 0.3.0)
+
+A game normally needs only a `GameProfile` (above). Forza Motorsport 6 needs behaviour a profile cannot express (car pass, mirror
+handling, own presets), so it is a separate engine in `src/games/fm6/`. All games start through the Azimuth launcher, so the
+engine is chosen the same way profiles are: the first pixel shader whose hash belongs to a game claims the process
+(`engine_claim` in `src/engine.c`; FH profile lock -> FH, an FM6 hash -> FM6). Until then both engines observe; afterwards the
+other engine is dormant (every hook passes straight through). `hooks.c` keeps the DXGI exports and the D3D12CreateDevice patch
+and hands device and swap chain to both engines. The FM6 sources use `fm6_names.h` to rename their global symbols so both link
+into one dxgi.dll. Neither engine hooks Present (Steam overlay). Manual override: `AZIMUTH_DLAA_GAME=fm6|fh` or
+`azimuth_dlaa_game.txt` next to dxgi.dll.
