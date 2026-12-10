@@ -1,20 +1,19 @@
-Azimuth-DLAA 0.3.0 alpha - unified FH2/FH3/FM6 public-test build
+Azimuth-DLAA 0.4.0 - unified FH2/FH3/FM5/FM6 build
 
 SUPPORTED
   Forza Horizon 2                         Azimuth 1.0.3 / 1.0.4
-  Storm Island                            Azimuth 1.0.3 / 1.0.4
+  Forza Horizon 2 Storm Island            Azimuth 1.0.3 / 1.0.4
   Forza Horizon 2 Presents Fast & Furious Azimuth 1.0.3 / 1.0.4
   Forza Horizon 3                         Azimuth 1.0.4
+  Forza Motorsport 5                      Azimuth 1.0.4
   Forza Motorsport 6                      Azimuth 1.0.4
-
-Forza Motorsport 5 is in development and not supported by this build yet.
 
 The game is detected automatically from its shaders (nothing to configure).
 
 INSTALLATION
 1. Copy dxgi.dll and azimuth_ngx.dll next to azimuth.exe.
 2. Provide nvngx_dlss.dll (310.5.0.0 or newer for preset M support) from an official NVIDIA DLSS SDK/runtime source.
-3. Turn anti-aliasing off in Azimuth.
+3. Turn anti-aliasing off in Azimuth. Keep motion blur On at any preset for FH2/3.
 4. Launch a supported game.
 
 If you previously forced a DLSS preset for azimuth.exe through NVIDIA Profile Inspector or the
@@ -24,24 +23,26 @@ overrides the hotkey.
 CONTROL
   F11               toggle DLAA on/off
   Ctrl+Shift+F7     cycle the DLAA render preset
-                    FH2/FH3: DEFAULT (K), C, D, E, F, J, K, L, M
+                    FH2/FH3: J (default), E, F, K, L, M
+                    FM5:     E (default), F, K, M
                     FM6:     E (default), F, M
 
 PRESETS
 FH2 / FH3
-  Recommended at 4K: E (CNN) or K (transformer gen 1).
-  M (transformer gen 2) is heavier with little visible difference.
-  K is the default preset when nvngx_dlss.dll is 310.1.0.0 or newer.
-  Other presets are available for testing. Older presets need an older nvngx_dlss.dll;
-  with a newer one they fall back to the current default preset.
+  J (transformer gen 1) is default, the best balance.
+  E/F (CNN) are good alternatives if you need better performance, E - sharper, F - softer with better antialiasing.
+  L/M (transformer gen 2) are available for testing. Heavier on GPU with little visible
+  benefits and needs nvngx_dlss.dll 310.5.0.0 or newer.
 
-FM6 (presets handpicked after thorough testing)
-  E  default, the best balance. CNN and transformer gen 1 models leave ghosting trails behind
-     cars, so FM6 renders cars in a separate pass. This leaves a small outline around cars,
-     a known limitation.
-  F  like E with a softer look.
-  M  the best image quality. It needs no separate car pass, but is very demanding in DLAA
+FM5 / FM6
+  E  (CNN) is default, the best balance. 
+  F  (CNN) like E with a softer look.
+  K  (FM5 only) (transformer gen 1) pretty similar to E.
+  M  (transformer gen 2) the best image quality. It needs no separate car pass, but is very demanding in DLAA
      mode, especially at 4K.
+  CNN and transformer gen 1 models leave ghosting trails behind
+  cars, so FM5/FM6 renders cars in a separate pass. This leaves a small outline around cars,
+  a known limitation.
 
 PHOTO MODE
 DLAA is supported in photo mode. When the game stops producing its normal velocity pass,
@@ -49,7 +50,10 @@ Azimuth-DLAA uses zero motion vectors with a history reset. If a completely stat
 photo frame does not visibly update after F11, move the camera slightly to force a redraw.
 
 LOG
-  azimuth_dlaa.log  (Separate FM6 log: off by default; create an empty fm6_dlaa_debug.txt next to dxgi.dll to get fm6_dlaa.log)
+  azimuth_dlaa.log  minimal log (build, detected game, warnings), always written.
+  Optional detailed log: create an empty <game>_dlaa_debug.txt next to dxgi.dll
+  (fh2_dlaa_debug.txt, fh3_dlaa_debug.txt, fm5_dlaa_debug.txt or fm6_dlaa_debug.txt)
+  to get <game>_dlaa.log. Off by default.
 
 If reporting an issue, include the log plus your Azimuth version, GPU, NVIDIA driver,
 resolution, game/DLC and where the issue happened.
