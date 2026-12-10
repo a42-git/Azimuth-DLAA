@@ -27,8 +27,8 @@
 #include "fm6_common.h"
 #include "../../engine.h"
 
-/* Live while the process is unclaimed or claimed by FM6; dormant (pure pass-through) once an FH profile locks. */
-static int fm6_live(void) { return engine_state() != ENGINE_FH; }
+/* Live while the process is unclaimed or claimed by FM6; dormant (pure pass-through) once FH or FM5 claims it. */
+static int fm6_live(void) { int e = engine_state(); return e == ENGINE_UNKNOWN || e == ENGINE_FM6; }
 
 
 /* ---------------------------------------------------------------- logging */
@@ -412,6 +412,7 @@ typedef struct {
        object exactly like the entity basis does; used only when no entity basis was seen for the class. */
     float lw[SELF_OBJ_CLASSES][4][16];
     UINT lconf[SELF_OBJ_CLASSES][4];
+    float lpiv[SELF_OBJ_CLASSES][4][3]; /* local pivot of each part (M3 translation): identifies the same part across frames */
     UINT ln[SELF_OBJ_CLASSES];
     UINT lscans[SELF_OBJ_CLASSES];
 } CockpitObjectFrame;
@@ -2569,7 +2570,7 @@ static int cockpit_object_matrix_affine(const float m[16]) {
    the entity and is repeated bit-for-bit across many mesh draws in the frame.
    M0/M3 share the same 3x3 orientation. Using M0 instead of only its translation
    preserves the cockpit/car rotation that changes from frame to frame. */
-static int cockpit_object_extract_world(const ListState *s, float out_world[16]) {
+static int cockpit_object_extract_world(const ListState *s, float out_world[16], float out_pivot[3]) {
     if (!s || !(s->cbv_mask & (1u << 23)) || !s->cbv[23] || !out_world) { return 0; }
     float v[64];
     if (!read_cb_range_bytes(s->cbv[23], 0, v, sizeof(v))) { return 0; }
@@ -2591,6 +2592,7 @@ static int cockpit_object_extract_world(const ListState *s, float out_world[16])
     /* Reject the zero-base records that coexist in root23. */
     if (m0[3] * m0[3] + m0[7] * m0[7] + m0[11] * m0[11] < 1.0e-4f) { return 0; }
     memcpy(out_world, m0, 16 * sizeof(float));
+    if (out_pivot) { out_pivot[0] = m3[3]; out_pivot[1] = m3[7]; out_pivot[2] = m3[11]; }
     /* 2 = a rigid mesh-part transform (has a local pivot offset): not the entity basis, but it moves rigidly
        with the car. Used per class only when no entity basis was seen. */
     return loose ? 2 : 1;
@@ -2626,8 +2628,8 @@ static void latch_cockpit_object_transform(const ListState *s) {
     ReleaseSRWLockShared(&cockpit_object_lock);
     if (already_confirmed) return;
 
-    float world[16];
-    int ex = cockpit_object_extract_world(s, world);
+    float world[16], pivot[3] = {0, 0, 0};
+    int ex = cockpit_object_extract_world(s, world, pivot);
     if (ex == 0) return;
 
     if (ex == 2) {
@@ -2646,6 +2648,7 @@ static void latch_cockpit_object_transform(const ListState *s) {
             if (f2->lconf[cls][k] < 0xffffu) ++f2->lconf[cls][k];
         } else if (f2->ln[cls] < 4) {
             memcpy(f2->lw[cls][f2->ln[cls]], world, sizeof(world));
+            memcpy(f2->lpiv[cls][f2->ln[cls]], pivot, sizeof(pivot));
             f2->lconf[cls][f2->ln[cls]] = 1;
             ++f2->ln[cls];
         }
@@ -2708,13 +2711,21 @@ static UINT cockpit_object_transforms_for_resolve(LONG64 resolve_id,
    No D3D allocations, shader creation, or GPU readback are involved.
    Relative radius is deliberately conservative and logged for calibration.
    0=unknown: preserve last confirmed view instead of inventing a change. */
+/* Bonnet/helmet detection: in those views the player's car body is not drawn, so no object transform lies near the
+   camera and the pose classifier below can never see the car. Chase and cockpit always find it. When the camera is
+   known but no car is near it, return 4 ("car not found"); view_activate_and_route turns a long enough run of these
+   during gameplay into BONNET. Without this a race that starts in bonnet/helmet view stayed "chase" (raw mirrors)
+   until the camera was cycled through cockpit. */
+#define CAMDETECT_NO_CAR 4
 static LONG camdetect_detect_camera_view(LONG64 rs){
     if(rs<=0||InterlockedCompareExchange(&active_resolve_role,0,0)!=ROLE_RESOLVE_2F4S)return 0;
     float view[16], car[SELF_OBJ_CLASSES][16];
     UINT cmask;
-    if(!scene_geometry_camera_for_resolve(rs,view,NULL,NULL)||
-       !((cmask=cockpit_object_transforms_for_resolve(rs,car))&~1u)){
+    if(!scene_geometry_camera_for_resolve(rs,view,NULL,NULL)){
         InterlockedIncrement64(&camdetect_camera_missing);return 0;
+    }
+    if(!((cmask=cockpit_object_transforms_for_resolve(rs,car))&~1u)){
+        InterlockedIncrement64(&camdetect_camera_missing);return CAMDETECT_NO_CAR;
     }
     double inv[16];
     if(!self_mat4_inverse_double(view,inv))return 0;
@@ -2728,10 +2739,28 @@ static LONG camdetect_detect_camera_view(LONG64 rs){
         double ex=inv[3]-(double)car[c][3],ey=inv[7]-(double)car[c][7],ez=inv[11]-(double)car[c][11];
         double d=sqrt(ex*ex+ey*ey+ez*ez);
         if(d<0.01||d>15.0)continue;
+        /* Pose filter: an opponent is not "the player's car" just because it is near. Chase cameras sit 1.6-2.5 m
+           above the car's origin along the car's own up axis (logs: radius 4-7 m), cockpit cameras inside it
+           (radius < 2.6 m). From a bonnet/helmet camera, cars on the grid or alongside are only 0.3-0.9 m below it,
+           and they made a bonnet race start with opponents read as chase (raw mirrors). */
+        {
+            int ui=0;float uy=0;
+            for(int a=0;a<3;++a){float yv=car[c][4+a];if(fabsf(yv)>fabsf(uy)){uy=yv;ui=a;}}
+            double ux=car[c][ui],uyy=car[c][4+ui],uz=car[c][8+ui],ul=sqrt(ux*ux+uyy*uyy+uz*uz);
+            double up=ul>1e-6?(ex*ux+ey*uyy+ez*uz)/ul:ey;
+            if(uyy<0)up=-up;
+            int inside=d<2.6||(InterlockedCompareExchange(&view_auto,0,0)==2&&d<3.0);
+            if(!inside&&!(d<=9.5&&up>=1.2)){
+                static LONG64 rejected;LONG64 rn=++rejected;
+                if(rn<=8||(rn%600)==0)
+                    log_msg("FM6 [camera detect] NOT PLAYER POSE cls=%u d=%.2f up=%.2f (opponent/bonnet view) n=%lld",c,d,up,rn);
+                continue;
+            }
+        }
         if((LONG)c==player_cls){pick=(int)c;pick_d=d;break;}
         if(d<pick_d){pick_d=d;pick=(int)c;}
     }
-    if(pick<0){InterlockedIncrement64(&camdetect_camera_missing);return 0;}
+    if(pick<0){InterlockedIncrement64(&camdetect_camera_missing);return CAMDETECT_NO_CAR;}
     if(player_cls!=0&&pick!=(int)player_cls&&player_lost<90){
         /* The previous pick dropped out for a moment (partly culled, one draw missing): hold it instead of
            switching to whichever opponent is close. Re-pick only after ~1.5 s without it. */
@@ -2748,11 +2777,11 @@ static LONG camdetect_detect_camera_view(LONG64 rs){
     /* Distances are world units, NOT pixels. Candidate ranges are hypotheses
        until the car-specific radius trace is confirmed in-game. */
     LONG stable=InterlockedCompareExchange(&view_auto,0,0);
-    LONG candidate=radius<2.6?2:(radius<5.2?3:1);
+    /* Bonnet/helmet are detected by the car NOT being found (CAMDETECT_NO_CAR). The old 2.6-5.2 m "bonnet" band
+       caught FM6's near chase camera (5.2-5.7 m), which switched the car pass off there (red CNN ghosting). */
+    LONG candidate=radius<2.6?2:1;
     /* Hysteresis keeps road bumps/steering-camera sway from flapping ownership. */
     if(stable==2 && radius<3.0)candidate=2;
-    else if(stable==3 && radius>=2.3 && radius<5.6)candidate=3;
-    else if(stable==1 && radius>=4.9)candidate=1;
     LONG64 n=InterlockedIncrement64(&camdetect_camera_samples);
     static LONG last;
     if(n<=12||(n%240)==0||candidate!=last){
@@ -2767,13 +2796,50 @@ static LONG camdetect_detect_camera_view(LONG64 rs){
    world matrices recovered from root23. self_build_clip_reprojection returns the
    column-vector matrix; FM6 GenerateVelocity consumes a row-vector table, so T^T
    is uploaded into the existing objmv() buffer. */
+/* Current and previous transforms of the SAME thing per class. The old path took each frame's pick on its own: when
+   one frame had the entity basis and the other only a mesh part, or the two frames picked different mesh parts
+   (each has its own pivot offset), the object's motion was off by that offset for the frame. That is one source of
+   the opponent shake. Pairs are now basis+basis, or parts with the same local pivot. */
+static UINT cockpit_object_transform_pairs(LONG64 cur_id, float cw[SELF_OBJ_CLASSES][16], float pw[SELF_OBJ_CLASSES][16]) {
+    if (cur_id <= 1) return 0;
+    UINT cs = (UINT)((UINT64)cur_id & (COCKPIT_OBJ_RING - 1)), ps = (UINT)((UINT64)(cur_id - 1) & (COCKPIT_OBJ_RING - 1));
+    UINT mask = 0;
+    AcquireSRWLockShared(&cockpit_object_lock);
+    const CockpitObjectFrame *c = &cockpit_object_frame[cs], *p = &cockpit_object_frame[ps];
+    if (c->resolve_hint == cur_id && p->resolve_hint == cur_id - 1) {
+        for (UINT k = 1; k < SELF_OBJ_CLASSES; ++k) {
+            UINT bit = 1u << k;
+            if ((c->confirmed_mask & bit) && (p->confirmed_mask & bit)) {
+                memcpy(cw[k], c->world[k], sizeof(c->world[k]));
+                memcpy(pw[k], p->world[k], sizeof(p->world[k]));
+                mask |= bit;
+                continue;
+            }
+            if ((c->confirmed_mask | p->confirmed_mask) & bit) continue; /* basis in one frame only: no safe pair */
+            for (UINT i = 0; i < c->ln[k] && !(mask & bit); ++i) {
+                if (c->lconf[k][i] < 2) continue;
+                for (UINT j = 0; j < p->ln[k]; ++j) {
+                    if (p->lconf[k][j] < 2) continue;
+                    float dx = c->lpiv[k][i][0] - p->lpiv[k][j][0], dy = c->lpiv[k][i][1] - p->lpiv[k][j][1],
+                          dz = c->lpiv[k][i][2] - p->lpiv[k][j][2];
+                    if (dx * dx + dy * dy + dz * dz > 1.0e-6f) continue;
+                    memcpy(cw[k], c->lw[k][i], sizeof(c->lw[k][i]));
+                    memcpy(pw[k], p->lw[k][j], sizeof(p->lw[k][j]));
+                    mask |= bit;
+                    break;
+                }
+            }
+        }
+    }
+    ReleaseSRWLockShared(&cockpit_object_lock);
+    return mask;
+}
+
 static UINT build_cockpit_object_rows(LONG64 color_id,
                                       const float cur_vp[16], const float prev_vp[16],
                                       UINT out_rows[SELF_OBJ_ROWS * 4]) {
     float cw[SELF_OBJ_CLASSES][16], pw[SELF_OBJ_CLASSES][16];
-    UINT cm = cockpit_object_transforms_for_resolve(color_id, cw);
-    UINT pm = cockpit_object_transforms_for_resolve(color_id - 1, pw);
-    UINT mask = cm & pm;
+    UINT mask = cockpit_object_transform_pairs(color_id, cw, pw);
     mask &= ~1u; /* class 0 remains the dedicated world reprojection path */
     if (!mask) return 0;
     memset(out_rows, 0, SELF_OBJ_ROWS * 4 * sizeof(UINT));
@@ -3421,6 +3487,27 @@ static int build_self_mv(ID3D12GraphicsCommandList *cl, const ListState *s, ID3D
             memcpy((BYTE *)self_obj_rows_mapped + (SIZE_T)object_row_base * 16u,
                    snap->rows, sizeof(snap->rows));
             object_rows_valid = 1;
+        } else if (!semantic_stale) {
+            /* Opponent shake fix: when FM6's object table was not captured for this exact resolve (the capture landed
+               on a neighbouring resolve id, or the velocity pass skipped a frame), every object pixel got a ZERO motion
+               vector for that frame, and DLAA pulled moving opponents back for a frame. Reuse the newest table from
+               the last 2 resolves instead: object motion barely changes from one frame to the next. */
+            for (LONG64 back = 1; back <= 2 && !object_rows_valid; ++back) {
+                UINT ps = (UINT)((UINT64)(color_id - back) & (SELF_OBJ_UPLOAD_SLOTS - 1));
+                const ObjectMvSnapshot *pv = &object_mv_snapshot[ps];
+                if (pv->valid && pv->resolve_id == color_id - back) {
+                    object_row_base = slot * SELF_OBJ_ROWS;
+                    memcpy((BYTE *)self_obj_rows_mapped + (SIZE_T)object_row_base * 16u,
+                           pv->rows, sizeof(pv->rows));
+                    object_rows_valid = 1;
+                }
+            }
+            static LONG64 reused, missing;
+            LONG64 n = object_rows_valid ? ++reused : ++missing;
+            if (n <= 5 || (n % 300) == 0)
+                log_msg("FM6 [object mv] table missing for resolve=%lld: %s (reused=%lld missing=%lld)",
+                        color_id, object_rows_valid ? "reused previous table" : "NO TABLE, objects get zero MV",
+                        reused, missing);
         }
         ReleaseSRWLockShared(&object_mv_lock);
 
@@ -3451,6 +3538,68 @@ static int build_self_mv(ID3D12GraphicsCommandList *cl, const ListState *s, ID3D
                     if (count <= 3 || (count % 300) == 0)
                         log_msg("FM6 [class1] CLASS1 ROOT22 PAIR applied=%lld resolve=%lld final_camera=%d native_stale=%d", 
                                 count, color_id, self_final_view_camera_active, semantic_stale);
+                }
+            }
+            {
+                /* Opponent motion: races run on this synthesized path, and our reconstruction of opponent cars
+                   was wrong often enough to make them shake. Opponents take FM6's own per-class table instead
+                   (captured from FinalCombine every frame; it is what FM6's own AA uses). The player's car keeps
+                   our reconstruction, and in cockpit/bonnet it never takes the native table (unreliable there). */
+                static UINT native_rows[SELF_OBJ_ROWS * 4];
+                int native_ok = 0;
+                AcquireSRWLockShared(&object_mv_lock);
+                const ObjectMvSnapshot *ns = &object_mv_snapshot[slot];
+                if (ns->valid && ns->resolve_id == color_id) {
+                    memcpy(native_rows, ns->rows, sizeof(native_rows));
+                    native_ok = 1;
+                }
+                ReleaseSRWLockShared(&object_mv_lock);
+                static LONG64 nat_frames, nat_missing;
+                if (native_ok) {
+                    ++nat_frames;
+                    LONG pc = g_player_cls;
+                    int inside = InterlockedCompareExchange(&view_active, 0, 0) != 1;
+                    for (UINT c = 1; c < SELF_OBJ_CLASSES; ++c) {
+                        if ((LONG)c == pc && (inside || (synth_mask & (1u << c)))) continue;
+                        const float *nr = (const float *)(native_rows + c * 16);
+                        int nonzero = 0;
+                        for (int i = 0; i < 16; ++i) if (nr[i] != 0.0f) { nonzero = 1; break; }
+                        if (!nonzero) continue;
+                        if (!synth_mask) memset(synth_rows, 0, sizeof(synth_rows));
+                        memcpy(synth_rows + c * 16, native_rows + c * 16, 16 * sizeof(UINT));
+                        synth_mask |= 1u << c;
+                    }
+                } else {
+                    LONG64 m = ++nat_missing;
+                    if (m <= 5 || (m % 600) == 0)
+                        log_msg("FM6 [object mv] native table NOT available for resolve=%lld (missing=%lld frames=%lld)", color_id, m, nat_frames);
+                }
+            }
+            {
+                /* Opponent shake fix: a class with pixels on screen but no transform pair this frame used to fall
+                   back to static-world (camera only) motion, a one-frame jerk for any moving car. That happened
+                   often at LOD distance, where cars have few draws. Hold the class's last motion for up to 3 frames. */
+                static UINT held_rows[SELF_OBJ_CLASSES][16];
+                static LONG64 held_rs[SELF_OBJ_CLASSES];
+                static LONG64 held_uses, held_frames;
+                UINT used = 0;
+                for (UINT c = 1; c < SELF_OBJ_CLASSES; ++c) {
+                    if (synth_mask & (1u << c)) {
+                        memcpy(held_rows[c], synth_rows + c * 16, sizeof(held_rows[c]));
+                        held_rs[c] = color_id;
+                    } else if (held_rs[c] > 0 && color_id > held_rs[c] && color_id - held_rs[c] <= 3) {
+                        if (!synth_mask) memset(synth_rows, 0, sizeof(synth_rows));
+                        memcpy(synth_rows + c * 16, held_rows[c], sizeof(held_rows[c]));
+                        synth_mask |= 1u << c;
+                        used |= 1u << c;
+                        ++held_uses;
+                    }
+                }
+                if (used) {
+                    LONG64 hf = ++held_frames;
+                    if (hf <= 10 || (hf % 300) == 0)
+                        log_msg("FM6 [object mv] held last motion for classes 0x%08x resolve=%lld (frames=%lld class-uses=%lld)",
+                                used, color_id, hf, held_uses);
                 }
             }
             if (synth_mask) {
@@ -4296,10 +4445,45 @@ static ID3D12Resource *world_color, *world_motion, *world_depth;
 static void view_activate_and_route(LONG64 rs,LONG64 mv){
     static LONG applied_fringe=7;
     LONG target=0;
+    /* Race start fix: a race that begins in bonnet/helmet view (forced, or carried over from the previous race) never
+       went through a view change, so the mirror split kept stale state from the menus/previous race and the mirror
+       stayed without DLAA until the camera was cycled. Entering gameplay (scene resolves switch to 2F4S from the
+       front-end/intro family) now replays what a camera cycle does: view unknown -> detected view, split re-armed. */
+    {
+        static LONG last_role=-1;
+        LONG role=InterlockedCompareExchange(&active_resolve_role,0,0);
+        if(role==ROLE_RESOLVE_2F4S&&last_role!=-1&&last_role!=ROLE_RESOLVE_2F4S){
+            InterlockedExchange(&view_active,0);
+            if(InterlockedExchange(&view_gameplay_enabled,0)){
+                InterlockedExchange(&world_mode,0);
+                InterlockedExchange(&mirror_aa_mode,0);
+                dlss_housing_reset();mirror_invalidate();dlss_reset_history();
+            }
+            log_msg("FM6 [mirror view] GAMEPLAY ENTRY rs=%lld role %ld -> %ld: view and mirror split re-armed",
+                    rs,(long)last_role,(long)role);
+        }
+        last_role=role;
+    }
     if(!target){
         /* Classify the actual camera-to-car pose. Neither a cockpit-material
            PSO nor T16 draw counts distinguish cockpit/bonnet reliably in logs. */
         LONG observed=camdetect_detect_camera_view(rs);
+        {
+            /* ~1.5 s of gameplay with the camera known but no car near it = bonnet/helmet view. Replays and
+               cinematic cameras (far from the car) are excluded by the gameplay checks. */
+            static LONG no_car_run;
+            int gameplay=InterlockedCompareExchange(&final_route_final,0,0)==0&&!self_final_view_camera_active;
+            if(observed==CAMDETECT_NO_CAR&&gameplay){
+                if(++no_car_run>=90){
+                    observed=3;
+                    if(no_car_run==90)
+                        log_msg("FM6 [camera detect] NO CAR NEAR CAMERA for 90 gameplay resolves rs=%lld: BONNET/helmet view",rs);
+                }else observed=0;
+            }else{
+                if(observed!=CAMDETECT_NO_CAR)no_car_run=0;
+                if(observed==CAMDETECT_NO_CAR)observed=0;
+            }
+        }
         if(observed>=1&&observed<=3){
             LONG prior=InterlockedCompareExchange(&camdetect_candidate_view,0,0);
             LONG count=observed==prior?InterlockedIncrement(&camdetect_candidate_streak):1;
@@ -4332,7 +4516,22 @@ static void view_activate_and_route(LONG64 rs,LONG64 mv){
         }
         return;
     }
-    if(mv<4) return;
+    /* Prewarm normally waits for native gameplay MVs, but FM6 does not issue GenerateVelocity in cockpit/bonnet,
+       so a session whose first race starts in those views never got its mirror split. A detected cockpit/bonnet
+       pose (2F4S gameplay only) is just as good evidence of gameplay. */
+    /* Diagnostic for the bonnet race-start mirror issue: log every change of the split gate state. */
+    {
+        static LONG last_gate=-99;
+        LONG pw=InterlockedCompareExchange(&view_prewarm_state,0,0);
+        LONG gate=(mv<4&&target!=2&&target!=3)?1:(pw!=2?10+pw:(InterlockedCompareExchange(&view_gameplay_enabled,0,0)?3:2));
+        if(gate!=last_gate){
+            last_gate=gate;
+            log_msg("FM6 [mirror view] SPLIT GATE rs=%lld view=%s mv=%lld prewarm=%ld enabled=%ld role=%ld (1 waits native MV, 1x waits prewarm, 2 enabling, 3 on)",
+                rs,view_name(target),mv,(long)pw,(long)InterlockedCompareExchange(&view_gameplay_enabled,0,0),
+                (long)InterlockedCompareExchange(&active_resolve_role,0,0));
+        }
+    }
+    if(mv<4&&target!=2&&target!=3) return;
     LONG prewarm=InterlockedCompareExchange(&view_prewarm_state,0,0);
     if(prewarm==0){
         view_start_prewarm(self_mv_w,self_mv_h);
@@ -4712,6 +4911,18 @@ static void run_dlss_pre_final(ID3D12GraphicsCommandList *cl, ListState *s) {
            seq==0 is the front-end/bootstrap case where GenerateVelocity has never run. */
         int semantic_stale = InterlockedCompareExchange(&hybrid_scene_depth_active, 0, 0) ||
                              seq == 0 || mv_present_age < 0;
+        {
+            /* Shake diagnostic: a flip between the native object table and the synthesized one changes every
+               opponent's motion vectors for that frame. */
+            static int last_stale = -1; static LONG64 flips;
+            if (last_stale >= 0 && semantic_stale != last_stale) {
+                LONG64 f = ++flips;
+                if (f <= 20 || (f % 100) == 0)
+                    log_msg("FM6 [object mv] object table source %s at resolve=%lld (flips=%lld)",
+                            semantic_stale ? "-> SYNTHESIZED (stale)" : "-> NATIVE", rseq, f);
+            }
+            last_stale = semantic_stale;
+        }
         if (build_self_mv(cl, s, color_input, depth_input, (D3D12_RESOURCE_STATES)depth_state,
                           rseq, self_depth_id, self_depth_flip, semantic_stale,
                           &self_motion, &self_reactive, &self_depth_copy) && self_motion) {
@@ -4836,6 +5047,24 @@ static SRWLOCK shadow_lock = SRWLOCK_INIT;
 static volatile LONG64 shadow_queued, shadow_replayed;
 static volatile LONG64 shadow_fallback, shadow_dropped;
 static volatile LONG64 shadow_fallback_other_depth, shadow_fallback_full, shadow_fallback_not_ready;
+
+/* Car shadow in the car pass (every preset that uses the car pass, i.e. all except M/L; chase view).
+   In gameplay the projected car shadow is drawn natively into the scene colour (the deferral above is gated off),
+   so it went through the WORLD feature while the car went through the CAR feature, leaving a contrasty seam
+   between the car and its shadow. Right after each native shadow draw the same draw is repeated into two private
+   targets, one cleared white and one cleared black; any pixel the shadow darkens differs from 1 (white) or 0
+   (black), which gives a shadow mask whatever the blend mode. The car pass then sends the shadow to the car feature
+   too, and the composite crossfades by shadow strength, so the transparent border of the shadow decal stays in the
+   world feature and never forms an edge. The world input is unchanged (real road and shadow). If the deferred
+   route is ever active, or the shadow PSO writes stencil, nothing is captured and the release behaviour applies. */
+#define CS_BLEND_LO 0.10f /* shadow strength where the car feature starts to show */
+#define CS_BLEND_HI 0.70f /* ... and where it fully replaces the world feature */
+static ID3D12Resource *cs_tex[2];          /* [0] shadow drawn on white, [1] shadow drawn on black */
+static ID3D12DescriptorHeap *cs_rtv_heap;
+static D3D12_CPU_DESCRIPTOR_HANDLE cs_rtv[2];
+static volatile LONG64 cs_cap_rs=-1;       /* resolve the captured shadows belong to */
+static volatile LONG64 cs_cap_count, cs_cap_skip_stencil;
+static _Thread_local int cs_native_pending; /* set by shadow_skip_draw when it lets a shadow draw go native */
 
 /* Defer shadows only during active preset-K gameplay; all other scenes use native draws. */
 /* Self-healing guard: if deferred shadows are ever LOST (queued but not replayed in their own resolve, e.g. in
@@ -4971,6 +5200,43 @@ static void shadow_replay(ID3D12GraphicsCommandList *cl,const ListState *final_s
     InterlockedExchange(&scene_depth_state,(LONG)depth_before);
     restore_game_graphics_state(cl,final_state);
     if(final_state->stencil_ref_valid)real_OMSetStencilRef(cl,final_state->stencil_ref);
+}
+
+/* Car shadow capture (see cs_tex). A repeated draw would be stencil-rejected if the shadow PSO wrote stencil. */
+static int cs_stencil_untouched(ID3D12PipelineState *pso){
+    ScanPsoMapEntry *m=scan_find_pso(pso);
+    if(!m)return 0;
+    if(!m->stencil_enable||m->stencil_write_mask==0)return 1;
+    const UINT K=(UINT)D3D12_STENCIL_OP_KEEP;
+    return m->front_stencil_pass==K&&m->front_stencil_fail==K&&m->front_stencil_depth_fail==K&&
+           m->back_stencil_pass==K&&m->back_stencil_fail==K&&m->back_stencil_depth_fail==K;
+}
+/* Called right after the game's own shadow draw, with the command list still holding the game's state for that
+   draw (PSO, root bindings, IA, viewport, stencil ref). Only the render target is swapped, then restored. */
+static void car_shadow_capture(ID3D12GraphicsCommandList *cl,const ListState *s,UINT count,UINT instances,
+                               UINT start_index,INT base_vertex,UINT start_instance){
+    if(!cl||!s||!cs_tex[0]||!cs_tex[1]||!dlss_enabled()||!car_pass_wanted()||!view_chase())return;
+    if(!cs_stencil_untouched(s->pso)){
+        LONG64 n=InterlockedIncrement64(&cs_cap_skip_stencil);
+        if(n<=3||(n%600)==0)log_msg("FM6 [car shadow] CAPTURE SKIP n=%lld: shadow PSO writes stencil",n);
+        return;
+    }
+    LONG64 want=InterlockedCompareExchange64(&resolve_seq,0,0)+1; /* same convention as shadow_queue */
+    int fresh=InterlockedExchange64(&cs_cap_rs,want)!=want;
+    for(UINT t=0;t<2;++t)transition(cl,cs_tex[t],D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if(fresh){
+        static const float white[4]={1,1,1,1},black[4]={0,0,0,0};
+        cl->lpVtbl->ClearRenderTargetView(cl,cs_rtv[0],white,0,NULL);
+        cl->lpVtbl->ClearRenderTargetView(cl,cs_rtv[1],black,0,NULL);
+    }
+    for(UINT t=0;t<2;++t){
+        real_OMSetRenderTargets(cl,1,&cs_rtv[t],FALSE,s->has_dsv?&s->dsv:NULL);
+        real_DrawIndexedInstanced(cl,count,instances,start_index,base_vertex,start_instance);
+    }
+    for(UINT t=0;t<2;++t)transition(cl,cs_tex[t],D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    real_OMSetRenderTargets(cl,s->num_rtv,s->num_rtv?s->rtv:NULL,s->rtv_single,s->has_dsv?&s->dsv:NULL);
+    LONG64 n=InterlockedIncrement64(&cs_cap_count);
+    if(n<=3||(n%3000)==0)log_msg("FM6 [car shadow] CAPTURE n=%lld for_resolve=%lld fresh=%d",n,want,fresh);
 }
 
 /* ---------------------------------------------------------------- mirror/reflection source provenance
@@ -6200,16 +6466,32 @@ static int fringe_restore(ID3D12GraphicsCommandList *cl,const ListState *s,
 static volatile LONG car_pass_mode=3; /* default: car pass with preset F for the car (CNN presets, chase view) */
 #define CAR_PASS_N 5
 static ID3D12Resource *cp_tex[6];
-static ID3D12DescriptorHeap *cp_rtv_heap,*cp_comp_srv[2];
+static ID3D12DescriptorHeap *cp_rtv_heap,*cp_comp_srv[4];
 static D3D12_CPU_DESCRIPTOR_HANDLE cp_rtv[6];
 static ID3D12RootSignature *cp_comp_rs;
 static UINT cp_inc;
 static D3D12_CPU_DESCRIPTOR_HANDLE cp_scene_rtv;
 static UINT cp_srv_inc(void){if(!cp_inc&&g_device)cp_inc=ID3D12Device_GetDescriptorHandleIncrementSize(g_device,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);return cp_inc;}
 static ID3D12PipelineState *cp_split_pso,*cp_comp_pso;
+/* World fill + disocclusion fade. The WORLD feature never sees the car, but its input has the car's area filled.
+   Temporal fill: the car's area gets last frame's world result moved along the road motion, so it moves like road.
+   Fade: road that comes out from behind the car can still inherit stale CNN history for a few frames (grey car-shaped
+   ghost), and the CNN presets do not reject it. Every pixel keeps an age: frames since it was last covered by the
+   car, carried along with the road motion. Freshly uncovered pixels show the raw (un-DLAA'd) image, fading to the
+   world DLAA result over N frames, so the stale history is never shown. */
+#define CP_FADE_FRAMES 6
+/* Only the player's car uses the car feature; opponents stay in the world input with their own colour and
+   motion, like preset M. Distant opponents were a few pixels in the car feature, and blending their edges with
+   the filled world hole every frame hurt AA on them. */
+static ID3D12Resource *cp_prevw;     /* copy of last frame's world DLAA output */
+static LONG64 cp_prevw_rs=-1;
+static ID3D12Resource *cp_age[2];
+static ID3D12DescriptorHeap *cp_age_rtv_heap;
+static D3D12_CPU_DESCRIPTOR_HANDLE cp_age_rtv[2];
+static LONG64 cp_age_last_rs=-1;
 static volatile LONG cp_fail;
 static UINT cp_w,cp_h;
-static ID3D12Resource *cp_comp_res[2][3];
+static ID3D12Resource *cp_comp_res[4][8];
 static int cp_init(UINT w,UINT h){
     if(cp_split_pso&&cp_comp_pso&&cp_tex[0]&&cp_w==w&&cp_h==h)return 1;
     if(InterlockedCompareExchange(&cp_fail,0,0)||!g_device||!world_rs)return 0;
@@ -6224,12 +6506,32 @@ static int cp_init(UINT w,UINT h){
     static const char vs[]="float4 main(uint i:SV_VertexID):SV_POSITION{float2 p=float2((i<<1)&2,i&2);return float4(p*float2(2,-2)+float2(-1,1),0,1);}";
     static const char split_ps[]=
         "Texture2D<float3> Raw : register(t0);\n"
+        "Texture2D<float3> S1 : register(t1);\n" /* car shadow drawn on white */
         "Texture2D<float> Z : register(t2);\n"
         "Texture2D<float2> MV : register(t3);\n"
+        "Texture2D<float3> PrevW : register(t4);\n" /* last frame's world DLAA output (temporal fill) */
         "Texture2D<float> Cls : register(t5);\n"
-        "cbuffer P : register(b0) { float4 cfg; float4 cfg2; }\n"
+        "cbuffer P : register(b0) { float4 cfg; float4 cfg2; }\n" /* cfg.x car shadow valid, cfg.y shadow threshold, cfg.z temporal fill */
         "static const int2 dirs[8]={int2(0,1),int2(-1,0),int2(1,0),int2(0,-1),int2(-1,1),int2(1,1),int2(-1,-1),int2(1,-1)};\n"
-        "bool isobj(int2 p){return Cls.Load(int3(p,0))>0.001;}\n"
+        /* cfg.w = player car class: only the player's car (and mirror/marker ids >= 26) goes through the car
+           feature; opponents stay in the world input with their own colour and motion, exactly like preset M.
+           0 = unknown or the old all-objects mode. */
+        "bool isobj(int2 p){float k=Cls.Load(int3(p,0));if(cfg.w<0.5)return k>0.001;uint id=(uint)round(k*255.0);\n"
+        " return id>=26u||id==(uint)round(cfg.w);}\n"
+        "bool issh(int2 p){if(cfg.x<0.5)return false;\n"
+        " return dot(1.0-S1.Load(int3(p,0)),1.0/3.0)>cfg.y;}\n"
+        "bool incar(int2 p){return isobj(p)||issh(p);}\n"
+        "bool nearcar(int2 q,int maxR,int2 mx,out int2 hit){\n"
+        " hit=q;\n"
+        " [loop]for(int r=1;r<=maxR;++r){\n"
+        "  [unroll]for(int i=0;i<8;++i){\n"
+        "   int2 p=q+dirs[i]*r;\n"
+        "   if(p.x<0||p.y<0||p.x>mx.x||p.y>mx.y)continue;\n"
+        "   if(incar(p)){hit=p;return true;}\n"
+        "  }\n"
+        " }\n"
+        " return false;\n"
+        "}\n"
         "bool nearest(int2 q,bool wantObj,int maxR,int stp,int2 mx,out int2 hit){\n"
         " hit=q;\n"
         " [loop]for(int r=stp;r<=maxR;r+=stp){\n"
@@ -6250,10 +6552,15 @@ static int cp_init(UINT w,UINT h){
         " if(isobj(q)){\n"
         "  bool got=nearest(q,false,96,3,mx,hit);\n"
         "  if(!got)got=nearest(q,false,720,24,mx,hit);\n"
-        "  if(got){o.wc=Raw.Load(int3(hit,0));o.wm=MV.Load(int3(hit,0));o.wz=Z.Load(int3(hit,0));}\n"
+        "  if(got){o.wc=Raw.Load(int3(hit,0));o.wm=MV.Load(int3(hit,0));o.wz=Z.Load(int3(hit,0));\n"
+        /* temporal fill: carry last frame's world result along the road motion, so the road under the car keeps
+           moving like road (what slid under the front of the car comes out at the back) instead of being a
+           per-frame copy of the nearest pixel that the CNN history smears into a grey car shape */
+        "   if(cfg.z>0.5){int2 pp=int2(floor(float2(q)+0.5+o.wm*float2(w,h)));\n"
+        "    if(pp.x>=0&&pp.y>=0&&pp.x<=mx.x&&pp.y<=mx.y)o.wc=PrevW.Load(int3(pp,0));}}\n"
         "  else{o.wc=float3(0.045,0.045,0.05);o.wm=float2(0,0);}\n"
-        " }else{\n"
-        "  if(nearest(q,true,6,1,mx,hit)){o.cc=Raw.Load(int3(hit,0));o.cm=MV.Load(int3(hit,0));o.cz=Z.Load(int3(hit,0));}\n"
+        " }else if(!issh(q)){\n" /* car shadow pixels keep their own (already shadowed) colour in the car input */
+        "  if(nearcar(q,6,mx,hit)){o.cc=Raw.Load(int3(hit,0));o.cm=MV.Load(int3(hit,0));o.cz=Z.Load(int3(hit,0));}\n"
         "  else{o.cc=float3(0.02,0.02,0.02);o.cm=float2(0,0);o.cz=1.0;}\n"
         " }\n"
         " return o;\n"
@@ -6262,17 +6569,41 @@ static int cp_init(UINT w,UINT h){
         "Texture2D<float3> W : register(t0);\n"
         "Texture2D<float3> C : register(t1);\n"
         "Texture2D<float> K : register(t2);\n"
-        "cbuffer P : register(b0) { float4 cfg; }\n"
-        "float4 main(float4 pos:SV_POSITION):SV_TARGET{\n"
-        " int2 q=int2(pos.xy);\n"
-        " float3 c=W.Load(int3(q,0));\n"
-        " if(K.Load(int3(q,0))>0.001){\n"
+        "Texture2D<float3> S1 : register(t3);\n"
+        "Texture2D<float3> S0 : register(t4);\n"
+        "Texture2D<float3> Raw : register(t5);\n"   /* raw scene colour (DLAA input) */
+        "Texture2D<float2> MV : register(t6);\n"    /* world (road) motion, current->previous, UV units */
+        "Texture2D<float> AgeP : register(t7);\n"   /* last frame's age (frames since car / 64) */
+        /* cfg.xy car edge smoothing, cfg.z car shadow valid, cfg.w player car class (0 = all objects); cfg2.xy shadow strength where the car
+           feature starts / fully takes over; cfg2.z fade frames (0 off), cfg2.w previous age valid */
+        "cbuffer P : register(b0) { float4 cfg; float4 cfg2; }\n"
+        "struct CO{float4 c:SV_Target0;float age:SV_Target1;};\n"
+        "float sd(int2 p){if(cfg.z<0.5)return 0;uint w,h;S1.GetDimensions(w,h);\n"
+        " if(p.x<0||p.y<0||p.x>=(int)w||p.y>=(int)h)return 0;\n"
+        " return saturate(max(dot(1.0-S1.Load(int3(p,0)),1.0/3.0),dot(S0.Load(int3(p,0)),1.0/3.0)));}\n"
+        /* cfg.w = player car class (see split shader) */
+        "bool kc(int2 p){float k=K.Load(int3(p,0));if(cfg.w<0.5)return k>0.001;\n"
+        " uint id=(uint)round(k*255.0);return id>=26u||id==(uint)round(cfg.w);}\n"
+        "bool km(int2 p){return kc(p)||sd(p)>cfg2.x;}\n"
+        "CO main(float4 pos:SV_POSITION){\n"
+        " CO o;int2 q=int2(pos.xy);uint dw,dh;K.GetDimensions(dw,dh);\n"
+        " bool car=kc(q);\n"
+        " float agef=64.0;\n"
+        " if(car)agef=0;\n"
+        " else if(cfg2.w>0.5){int2 p=int2(floor(float2(q)+0.5+MV.Load(int3(q,0))*float2(dw,dh)));\n"
+        "  if(p.x>=0&&p.y>=0&&p.x<(int)dw&&p.y<(int)dh)agef=min(AgeP.Load(int3(p,0))*64.0+1.0,64.0);}\n"
+        " o.age=agef/64.0;\n"
+        " float fr=(cfg2.z>0.5&&!car)?1.0-saturate((agef-1.0)/cfg2.z):0;\n" /* 1 = just uncovered: raw */
+        " float3 c=lerp(W.Load(int3(q,0)),Raw.Load(int3(q,0)),fr);\n"
+        " if(car){\n"
         "  int R=(int)cfg.x;float a=1;\n"
-        "  if(R>0){float n=0,t=0;[loop]for(int y=-R;y<=R;++y){[loop]for(int x=-R;x<=R;++x){n+=(K.Load(int3(q+int2(x,y),0))>0.001)?1.0:0.0;t+=1.0;}}\n"
+        "  if(R>0){float n=0,t=0;[loop]for(int y=-R;y<=R;++y){[loop]for(int x=-R;x<=R;++x){n+=km(q+int2(x,y))?1.0:0.0;t+=1.0;}}\n"
         "   a=cfg.y+(1.0-cfg.y)*smoothstep(0.22,0.89,n/t);}\n"
         "  c=lerp(c,C.Load(int3(q,0)),a);\n"
+        " }else{\n"
+        "  c=lerp(c,C.Load(int3(q,0)),smoothstep(cfg2.x,cfg2.y,sd(q)));\n" /* car shadow crossfade */
         " }\n"
-        " return float4(c,1);\n"
+        " o.c=float4(c,1);return o;\n"
         "}\n";
     hr=compile(vs,sizeof(vs)-1,"cp_vs",NULL,NULL,"main","vs_5_1",D3DCOMPILE_OPTIMIZATION_LEVEL1,0,&vb,&e);
     if(FAILED(hr)||!vb)goto fail;
@@ -6283,16 +6614,16 @@ static int cp_init(UINT w,UINT h){
     hr=compile(comp_ps,sizeof(comp_ps)-1,"cp_comp",NULL,NULL,"main","ps_5_1",D3DCOMPILE_OPTIMIZATION_LEVEL1,0,&cb,&e);
     if(FAILED(hr)||!cb){if(e)log_msg("FM6 [car pass] COMPOSITE SHADER ERROR: %s",(const char*)e->lpVtbl->GetBufferPointer(e));goto fail;}
     if(e){e->lpVtbl->Release(e);e=NULL;}
-    /* composite root signature: 3 SRVs, no constants */
+    /* composite root signature: 8 SRVs (world, car, class, car shadow on white/black, raw, motion, age) */
     D3D12_DESCRIPTOR_RANGE range;memset(&range,0,sizeof(range));
-    range.RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;range.NumDescriptors=3;
+    range.RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;range.NumDescriptors=8;
     D3D12_ROOT_PARAMETER rp[2];memset(rp,0,sizeof(rp));
     rp[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     rp[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
     rp[0].DescriptorTable.NumDescriptorRanges=1;rp[0].DescriptorTable.pDescriptorRanges=&range;
     rp[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     rp[1].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
-    rp[1].Constants.ShaderRegister=0;rp[1].Constants.RegisterSpace=0;rp[1].Constants.Num32BitValues=4;
+    rp[1].Constants.ShaderRegister=0;rp[1].Constants.RegisterSpace=0;rp[1].Constants.Num32BitValues=8;
     D3D12_ROOT_SIGNATURE_DESC rd;memset(&rd,0,sizeof(rd));rd.NumParameters=2;rd.pParameters=rp;
     rd.Flags=D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     hr=serialize(&rd,D3D_ROOT_SIGNATURE_VERSION_1,&sig,&se);
@@ -6315,11 +6646,11 @@ static int cp_init(UINT w,UINT h){
     for(UINT i=0;i<6;++i)pd.BlendState.RenderTarget[i].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
     hr=real_CreateGraphicsPipelineState(g_device,&pd,&IID_ID3D12PipelineState,(void**)&cp_split_pso);
     if(FAILED(hr)||!cp_split_pso)goto fail;
-    /* composite: one render target, overwrite */
+    /* composite: scene colour (overwrite) + disocclusion age */
     pd.pRootSignature=cp_comp_rs;
     pd.PS.pShaderBytecode=cb->lpVtbl->GetBufferPointer(cb);pd.PS.BytecodeLength=cb->lpVtbl->GetBufferSize(cb);
-    pd.NumRenderTargets=1;pd.RTVFormats[0]=DXGI_FORMAT_R11G11B10_FLOAT;
-    for(UINT i=1;i<8;++i)pd.RTVFormats[i]=DXGI_FORMAT_UNKNOWN;
+    pd.NumRenderTargets=2;pd.RTVFormats[0]=DXGI_FORMAT_R11G11B10_FLOAT;pd.RTVFormats[1]=DXGI_FORMAT_R8_UNORM;
+    for(UINT i=2;i<8;++i)pd.RTVFormats[i]=DXGI_FORMAT_UNKNOWN;
     hr=real_CreateGraphicsPipelineState(g_device,&pd,&IID_ID3D12PipelineState,(void**)&cp_comp_pso);
     if(FAILED(hr)||!cp_comp_pso)goto fail;
     /* textures */
@@ -6342,6 +6673,53 @@ static int cp_init(UINT w,UINT h){
         ID3D12Device_CreateRenderTargetView(g_device,cp_tex[i],NULL,cp_rtv[i]);
         if(i==5)cp_scene_rtv=cpu_handle(cp_rtv_heap,6,inc);
     }
+    /* previous world output for the temporal fill */
+    td.Format=DXGI_FORMAT_R11G11B10_FLOAT;
+    hr=ID3D12Device_CreateCommittedResource(g_device,&hp,D3D12_HEAP_FLAG_NONE,&td,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,NULL,&IID_ID3D12Resource,(void**)&cp_prevw);
+    if(FAILED(hr)||!cp_prevw)goto fail;
+    ID3D12Resource_SetName(cp_prevw,L"Azimuth [car pass] Previous World Output");
+    /* disocclusion age ping-pong (composite writes one, reads the other) */
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC ah;memset(&ah,0,sizeof(ah));ah.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;ah.NumDescriptors=2;
+        hr=ID3D12Device_CreateDescriptorHeap(g_device,&ah,&IID_ID3D12DescriptorHeap,(void**)&cp_age_rtv_heap);
+        if(FAILED(hr)||!cp_age_rtv_heap)goto fail;
+        td.Format=DXGI_FORMAT_R8_UNORM;
+        for(UINT i=0;i<2;++i){
+            hr=ID3D12Device_CreateCommittedResource(g_device,&hp,D3D12_HEAP_FLAG_NONE,&td,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,NULL,&IID_ID3D12Resource,(void**)&cp_age[i]);
+            if(FAILED(hr)||!cp_age[i])goto fail;
+            cp_age_rtv[i]=cpu_handle(cp_age_rtv_heap,i,inc);
+            ID3D12Device_CreateRenderTargetView(g_device,cp_age[i],NULL,cp_age_rtv[i]);
+        }
+        ID3D12Resource_SetName(cp_age[0],L"Azimuth [car pass] Disocclusion Age A");
+        ID3D12Resource_SetName(cp_age[1],L"Azimuth [car pass] Disocclusion Age B");
+    }
+    /* car shadow targets, same format as the scene colour the shadow PSO renders to. Not fatal: without them the
+       car pass runs as in 0.3.0. */
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC sh;memset(&sh,0,sizeof(sh));sh.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;sh.NumDescriptors=2;
+        ID3D12Resource *t[2]={NULL,NULL};
+        int good=SUCCEEDED(ID3D12Device_CreateDescriptorHeap(g_device,&sh,&IID_ID3D12DescriptorHeap,(void**)&cs_rtv_heap))&&cs_rtv_heap;
+        td.Format=DXGI_FORMAT_R11G11B10_FLOAT;
+        for(UINT i=0;good&&i<2;++i)
+            good=SUCCEEDED(ID3D12Device_CreateCommittedResource(g_device,&hp,D3D12_HEAP_FLAG_NONE,&td,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,NULL,&IID_ID3D12Resource,(void**)&t[i]))&&t[i];
+        if(good){
+            for(UINT i=0;i<2;++i){
+                cs_rtv[i]=cpu_handle(cs_rtv_heap,i,inc);
+                ID3D12Device_CreateRenderTargetView(g_device,t[i],NULL,cs_rtv[i]);
+            }
+            ID3D12Resource_SetName(t[0],L"Azimuth [car shadow] Shadow on White");
+            ID3D12Resource_SetName(t[1],L"Azimuth [car shadow] Shadow on Black");
+            cs_tex[0]=t[0];cs_tex[1]=t[1];
+            log_msg("FM6 [car shadow] READY %ux%u: car shadow goes through the car pass",w,h);
+        }else{
+            for(UINT i=0;i<2;++i)if(t[i])ID3D12Resource_Release(t[i]);
+            log_msg("FM6 [car shadow] INIT FAILED; car shadow stays in the world pass");
+        }
+        hr=S_OK;
+    }
     cp_w=w;cp_h=h;
     log_msg("FM6 [car pass] READY %ux%u: world/car split, independent car DLAA history",w,h);
     if(vb)vb->lpVtbl->Release(vb);if(sb)sb->lpVtbl->Release(sb);if(cb)cb->lpVtbl->Release(cb);
@@ -6354,26 +6732,32 @@ fail:
     if(vb)vb->lpVtbl->Release(vb);if(sb)sb->lpVtbl->Release(sb);if(cb)cb->lpVtbl->Release(cb);if(cm)FreeLibrary(cm);
     return 0;
 }
-static ID3D12DescriptorHeap *cp_comp_inputs(UINT rawidx){
-    ID3D12Resource *res[3]={cp_tex[0],dlss_car_output(),self_hist_class[rawidx]};
-    for(UINT i=0;i<3;++i)if(!res[i])return NULL;
-    if(cp_comp_srv[rawidx]){
-        for(UINT i=0;i<3;++i)if(cp_comp_res[rawidx][i]!=res[i])return NULL;
-        return cp_comp_srv[rawidx];
+/* one heap per (raw source path, history index): the raw source differs between the scene and private-world paths */
+static ID3D12DescriptorHeap *cp_comp_inputs(UINT rawidx,int use_world,ID3D12Resource *raw){
+    UINT k=(use_world?2u:0u)+rawidx;
+    ID3D12Resource *res[8]={cp_tex[0],dlss_car_output(),self_hist_class[rawidx],cs_tex[0],cs_tex[1],
+                            raw,cp_tex[1],cp_age[rawidx^1u]};
+    for(UINT i=0;i<3;++i)if(!res[i])return NULL; /* [3],[4] may be null: null SRVs, unused while cfg.z=0 */
+    for(UINT i=5;i<8;++i)if(!res[i])return NULL;
+    if(cp_comp_srv[k]){
+        for(UINT i=0;i<8;++i)if(cp_comp_res[k][i]!=res[i])return NULL;
+        return cp_comp_srv[k];
     }
     D3D12_DESCRIPTOR_HEAP_DESC d;memset(&d,0,sizeof(d));
-    d.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;d.NumDescriptors=3;d.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    d.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;d.NumDescriptors=8;d.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     ID3D12DescriptorHeap *heap=NULL;
     if(FAILED(ID3D12Device_CreateDescriptorHeap(g_device,&d,&IID_ID3D12DescriptorHeap,(void**)&heap))||!heap)return NULL;
-    DXGI_FORMAT f[3]={DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R8_UNORM};
-    for(UINT i=0;i<3;++i){
+    DXGI_FORMAT f[8]={DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R8_UNORM,
+                      DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R11G11B10_FLOAT,
+                      DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R8_UNORM};
+    for(UINT i=0;i<8;++i){
         D3D12_SHADER_RESOURCE_VIEW_DESC v;memset(&v,0,sizeof(v));
         v.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         v.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;v.Texture2D.MipLevels=1;v.Format=f[i];
         ID3D12Device_CreateShaderResourceView(g_device,res[i],&v,cpu_handle(heap,i,cp_inc));
-        cp_comp_res[rawidx][i]=res[i];
+        cp_comp_res[k][i]=res[i];
     }
-    cp_comp_srv[rawidx]=heap;
+    cp_comp_srv[k]=heap;
     return heap;
 }
 /* Returns 1 when the split DLAA ran and its composite is in `scene`; 0 when nothing was changed (caller runs the
@@ -6381,7 +6765,7 @@ static ID3D12DescriptorHeap *cp_comp_inputs(UINT rawidx){
 static ID3D12DescriptorHeap *cp_world_srv[2];
 static ID3D12Resource *cp_world_res[2][4];
 /* Source heap when the private world triplet (world_color/depth/motion) is the DLAA input, as in chase with the
-   mirror isolation active: t0 colour, t2 depth, t3 motion, t5 class; t1/t4 are null placeholders. */
+   mirror isolation active: t0 colour, t2 depth, t3 motion, t5 class; t1 car shadow on white, t4 previous world output. */
 static ID3D12DescriptorHeap *cp_world_inputs(UINT rawidx){
     ID3D12Resource *res[4]={world_color,world_depth,world_motion,self_hist_class[rawidx]};
     for(UINT i=0;i<4;++i)if(!res[i])return NULL;
@@ -6393,9 +6777,9 @@ static ID3D12DescriptorHeap *cp_world_inputs(UINT rawidx){
     d.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;d.NumDescriptors=6;d.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     ID3D12DescriptorHeap *heap=NULL;
     if(FAILED(ID3D12Device_CreateDescriptorHeap(g_device,&d,&IID_ID3D12DescriptorHeap,(void**)&heap))||!heap)return NULL;
-    ID3D12Resource *slot[6]={res[0],NULL,res[1],res[2],NULL,res[3]};
-    DXGI_FORMAT f[6]={DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R32_FLOAT,
-                      DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R8_UNORM};
+    ID3D12Resource *slot[6]={res[0],cs_tex[0],res[1],res[2],cp_prevw,res[3]}; /* t1 car shadow, t4 previous world output */
+    DXGI_FORMAT f[6]={DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R32_FLOAT,
+                      DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R8_UNORM};
     for(UINT i=0;i<6;++i){
         D3D12_SHADER_RESOURCE_VIEW_DESC v;memset(&v,0,sizeof(v));
         v.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -6422,9 +6806,9 @@ static ID3D12DescriptorHeap *cp_scene_inputs(UINT rawidx){
     d.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;d.NumDescriptors=6;d.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     ID3D12DescriptorHeap *heap=NULL;
     if(FAILED(ID3D12Device_CreateDescriptorHeap(g_device,&d,&IID_ID3D12DescriptorHeap,(void**)&heap))||!heap)return NULL;
-    ID3D12Resource *slot[6]={res[0],NULL,res[1],res[2],NULL,res[3]};
-    DXGI_FORMAT f[6]={DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R32_FLOAT,
-                      DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R8_UNORM};
+    ID3D12Resource *slot[6]={res[0],cs_tex[0],res[1],res[2],cp_prevw,res[3]}; /* t1 car shadow, t4 previous world output */
+    DXGI_FORMAT f[6]={DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R32_FLOAT,
+                      DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R8_UNORM};
     for(UINT i=0;i<6;++i){
         D3D12_SHADER_RESOURCE_VIEW_DESC v;memset(&v,0,sizeof(v));
         v.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -6443,15 +6827,23 @@ static int car_pass_run(ID3D12GraphicsCommandList *cl,const ListState *s,ID3D12R
     D3D12_RESOURCE_DESC sd;scene->lpVtbl->GetDesc(scene,&sd);
     if(sd.Format!=DXGI_FORMAT_R11G11B10_FLOAT||sd.SampleDesc.Count!=1)return 0;
     UINT w=(UINT)sd.Width,h=sd.Height;
+    /* cp_init first: it creates the car shadow targets the source heaps reference (t1/t4). */
+    if(!cp_init(w,h))return 0;
     ID3D12DescriptorHeap *heap=use_world?cp_world_inputs(rawidx):cp_scene_inputs(rawidx);
-    if(!heap||!cp_init(w,h)||!self_hist_class[rawidx])return 0;
+    if(!heap||!self_hist_class[rawidx])return 0;
+    /* car shadow: only when this resolve's native shadow draws were captured */
+    int cs_on=cs_tex[0]&&cs_tex[1]&&
+              InterlockedCompareExchange64(&cs_cap_rs,0,0)==InterlockedCompareExchange64(&resolve_seq,0,0);
     /* 1) split */
     for(UINT i=0;i<6;++i)transition(cl,cp_tex[i],D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
     real_SetDescriptorHeaps(cl,1,&heap);
     real_SetGraphicsRootSignature(cl,world_rs);
     real_SetGraphicsRootDescriptorTable(cl,0,gpu_handle(heap,0,cp_inc));
-    float zero8[8]={0,0,0,0,0,0,0,0};
-    real_SetGraphicsRoot32BitConstants(cl,1,8,zero8,0);
+    int tfill=cp_prevw_rs==InterlockedCompareExchange64(&resolve_seq,0,0)-1;
+    LONG pcls=g_player_cls;
+    if(pcls<0||pcls>=SELF_OBJ_CLASSES)pcls=0;
+    float split_cfg[8]={cs_on?1.0f:0.0f,CS_BLEND_LO,tfill?1.0f:0.0f,(float)pcls,0,0,0,0};
+    real_SetGraphicsRoot32BitConstants(cl,1,8,split_cfg,0);
     real_SetPipelineState(cl,cp_split_pso);
     real_OMSetRenderTargets(cl,6,cp_rtv,FALSE,NULL);
     D3D12_VIEWPORT vp={0,0,(float)w,(float)h,0,1};
@@ -6471,10 +6863,23 @@ static int car_pass_run(ID3D12GraphicsCommandList *cl,const ListState *s,ID3D12R
                     NULL,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                     NULL,D3D12_RESOURCE_STATE_RENDER_TARGET,
                     NULL,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,depth_inverted);
-    if(!ok)return -1;
+    if(!ok){cp_prevw_rs=-1;return -1;}
+    /* keep this frame's world result for next frame's temporal fill */
+    transition(cl,cp_tex[0],D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transition(cl,cp_prevw,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+    cl->lpVtbl->CopyResource(cl,cp_prevw,cp_tex[0]);
+    transition(cl,cp_prevw,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    transition(cl,cp_tex[0],D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    cp_prevw_rs=InterlockedCompareExchange64(&resolve_seq,0,0);
     /* 4) composite by class into the scene */
-    ID3D12DescriptorHeap *ch=cp_comp_inputs(rawidx);
+    ID3D12Resource *rawsrc=use_world?world_color:self_hist_color[rawidx];
+    ID3D12DescriptorHeap *ch=cp_comp_inputs(rawidx,use_world,rawsrc);
     if(!ch)return -1;
+    /* disocclusion age: previous frame's age is only valid if the car pass ran on the previous resolve */
+    LONG64 age_rs=InterlockedCompareExchange64(&resolve_seq,0,0);
+    int age_valid=(cp_age_last_rs==age_rs-1);
+    cp_age_last_rs=age_rs;
+    transition(cl,cp_age[rawidx],D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
     ID3D12Resource *co=dlss_car_output();
     transition(cl,co,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if(scene_state!=D3D12_RESOURCE_STATE_RENDER_TARGET)
@@ -6485,18 +6890,23 @@ static int car_pass_run(ID3D12GraphicsCommandList *cl,const ListState *s,ID3D12R
     {
         static const float lv[4][2]={{0,1},{1,0.5f},{2,0.35f},{3,0.2f}};
         LONG L=InterlockedCompareExchange(&car_smooth,0,0);if(L<0||L>3)L=2;
-        float cfg[4]={lv[L][0],lv[L][1],0,0};
-        real_SetGraphicsRoot32BitConstants(cl,1,4,cfg,0);
+        float cfg[8]={lv[L][0],lv[L][1],cs_on?1.0f:0.0f,(float)pcls,
+                      CS_BLEND_LO,CS_BLEND_HI,(float)CP_FADE_FRAMES,age_valid?1.0f:0.0f};
+        real_SetGraphicsRoot32BitConstants(cl,1,8,cfg,0);
     }
     real_SetPipelineState(cl,cp_comp_pso);
     ID3D12Device_CreateRenderTargetView(g_device,scene,NULL,cp_scene_rtv);
-    real_OMSetRenderTargets(cl,1,&cp_scene_rtv,FALSE,NULL);
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE rts[2]={cp_scene_rtv,cp_age_rtv[rawidx]};
+        real_OMSetRenderTargets(cl,2,rts,FALSE,NULL);
+    }
     real_RSSetViewports(cl,1,&vp);real_RSSetScissorRects(cl,1,&sc);
     real_IASetPrimitiveTopology(cl,D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     real_DrawInstanced(cl,3,1,0,0);
     if(scene_state!=D3D12_RESOURCE_STATE_RENDER_TARGET)
         transition(cl,scene,D3D12_RESOURCE_STATE_RENDER_TARGET,scene_state);
     transition(cl,co,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transition(cl,cp_age[rawidx],D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     restore_game_graphics_state(cl,s);
     return 1;
 }
@@ -7286,10 +7696,12 @@ static int shadow_skip_draw(const ListState *s, int indexed, UINT count, UINT in
                 (int)self_final_view_camera_active,InterlockedCompareExchange(&final_route_gameplay_writer_count,0,0),
                 dlss_m_policy(),
                 InterlockedCompareExchange64(&present_count,0,0)-InterlockedCompareExchange64(&mv_last_present,0,0));
+        cs_native_pending=indexed; /* drawn natively: capture it for the car pass after the real draw */
         return 0;
     }
     if(indexed && shadow_queue(s,count,instances,start_index,base_vertex,start_instance))
         return 1;
+    cs_native_pending=indexed;
     LONG64 f=InterlockedIncrement64(&shadow_fallback);
     if(f<=3||(f%300)==0)
         log_msg("FM6 SHADOW FALLBACK native n=%lld indexed=%d other_depth=%lld full=%lld not_ready=%lld",
@@ -7492,6 +7904,7 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
                                                         INT base_vertex, UINT start_instance) {
     if (!fm6_live()) { real_DrawIndexedInstanced(cl, index_count, instance_count, start_index, base_vertex, start_instance); return; }
     ListState *s = state_for(cl);
+    cs_native_pending=0;
     if(rear_active())rear_scene_note_geometry(s,1,index_count);
     latch_scene_geometry_camera(s);
     latch_cockpit_object_transform(s);
@@ -7547,6 +7960,10 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
     /* Captured BEFORE the native T34/T16 draw: exactly the still-visible
        scene under this mirror, not a guessed cubemap or painted road mask. */
     real_DrawIndexedInstanced(cl, index_count, instance_count, start_index, base_vertex, start_instance);
+    if(cs_native_pending){
+        cs_native_pending=0;
+        car_shadow_capture(cl,s,index_count,instance_count,start_index,base_vertex,start_instance);
+    }
     /* alternative 3072x1024 post-process may be indexed in bonnet. */
     objmv_object_draw(cl,s,index_count,instance_count,start_index,base_vertex,start_instance);
     mirror_mask_rasterize(cl,s,index_count,instance_count,start_index,base_vertex,start_instance);

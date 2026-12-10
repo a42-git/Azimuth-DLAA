@@ -1,0 +1,35 @@
+/* Renames the FM5 engine's externally visible symbols so it can live in the same dxgi.dll as the FH engine. */
+#pragma once
+#define dlss_aux_preset fm5_dlss_aux_preset
+#define dlss_car_available fm5_dlss_car_available
+#define dlss_car_output fm5_dlss_car_output
+#define dlss_car_reset fm5_dlss_car_reset
+#define dlss_cnn_preset fm5_dlss_cnn_preset
+#define dlss_cycle_preset fm5_dlss_cycle_preset
+#define dlss_debug_jitter fm5_dlss_debug_jitter
+#define dlss_depth_input fm5_dlss_depth_input
+#define dlss_depth_state fm5_dlss_depth_state
+#define dlss_enabled fm5_dlss_enabled
+#define dlss_end_frame fm5_dlss_end_frame
+#define dlss_frame_jitter fm5_dlss_frame_jitter
+#define dlss_housing_output fm5_dlss_housing_output
+#define dlss_housing_reset fm5_dlss_housing_reset
+#define dlss_init fm5_dlss_init
+#define dlss_jitter fm5_dlss_jitter
+#define dlss_m_policy fm5_dlss_m_policy
+#define dlss_preinit fm5_dlss_preinit
+#define dlss_preset_name fm5_dlss_preset_name
+#define dlss_preset_step fm5_dlss_preset_step
+#define dlss_preset_value fm5_dlss_preset_value
+#define dlss_rear_bridge_available fm5_dlss_rear_bridge_available
+#define dlss_rear_inline_available fm5_dlss_rear_inline_available
+#define dlss_rear_inline_output fm5_dlss_rear_inline_output
+#define dlss_rear_inline_reset fm5_dlss_rear_inline_reset
+#define dlss_reset_history fm5_dlss_reset_history
+#define dlss_run fm5_dlss_run
+#define dlss_run_car fm5_dlss_run_car
+#define dlss_run_housing fm5_dlss_run_housing
+#define dlss_run_rear_inline fm5_dlss_run_rear_inline
+#define dlss_toggle fm5_dlss_toggle
+#define hooks_transition fm5_hooks_transition
+#define log_msg fm5_log_msg

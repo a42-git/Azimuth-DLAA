@@ -34,6 +34,10 @@ typedef struct GameProfile {
 
     BOOL dispatch_indexed_resolve;
     BOOL capture_sets_write_states;
+
+    /* First cb1 row of the per-stencil-class velocity transform table (class 0 = camera).
+       Used only by the motion diagnostics; 0 disables them. */
+    UINT mv_class_row;
 } GameProfile;
 
 /* Matches a DXBC pixel shader against all known game profiles. The first match

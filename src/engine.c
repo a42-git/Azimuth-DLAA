@@ -12,7 +12,8 @@ static void forced_choice(HINSTANCE module) {
     DWORD n = GetEnvironmentVariableW(L"AZIMUTH_DLAA_GAME", env, 32);
     int pick = -1;
     if (n > 0 && n < 32) {
-        pick = (env[0] == L'f' || env[0] == L'F') && (env[1] == L'm' || env[1] == L'M') ? ENGINE_FM6 : ENGINE_FH;
+        int fm = (env[0] == L'f' || env[0] == L'F') && (env[1] == L'm' || env[1] == L'M');
+        pick = fm ? (env[2] == L'5' ? ENGINE_FM5 : ENGINE_FM6) : ENGINE_FH;
     } else {
         wchar_t file[MAX_PATH + 32];
         DWORD dn = GetModuleFileNameW(module, file, MAX_PATH);
@@ -26,13 +27,14 @@ static void forced_choice(HINSTANCE module) {
         ReadFile(h, text, sizeof(text) - 1, &got, NULL);
         CloseHandle(h);
         for (DWORD i = 0; i < got; ++i) if (text[i] >= 'A' && text[i] <= 'Z') text[i] += 32;
-        if (strstr(text, "fm6")) pick = ENGINE_FM6;
+        if (strstr(text, "fm5")) pick = ENGINE_FM5;
+        else if (strstr(text, "fm6")) pick = ENGINE_FM6;
         else if (strstr(text, "fh")) pick = ENGINE_FH;
     }
     if (pick >= 0) InterlockedCompareExchange(&state, pick, ENGINE_UNKNOWN);
 }
 
-/* DllMain. Optional manual override only (AZIMUTH_DLAA_GAME=fm6|fh, or azimuth_dlaa_game.txt); normally unknown. */
+/* DllMain. Optional manual override only (AZIMUTH_DLAA_GAME=fm6|fm5|fh, or azimuth_dlaa_game.txt); normally unknown. */
 void engine_init(HINSTANCE module) {
     forced_choice(module);
 }
